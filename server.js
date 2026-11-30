@@ -29,6 +29,7 @@ import statsRoutes from "./routes/stats.routes.js";
 import refundRoutes from "./routes/refund.routes.js";
 import contactRoutes from "./routes/contact.routes.js";
 import blogRoutes from "./routes/blog.routes.js";
+import trainingPortalRoutes from "./routes/trainingPortal.routes.js";
 
 connectDB();
 
@@ -86,6 +87,7 @@ app.use("/api/stats", statsRoutes);
 app.use("/api/refunds", refundRoutes);
 app.use("/api/contact", contactRoutes);
 app.use("/api/blogs", blogRoutes);
+app.use("/api/training", trainingPortalRoutes);
 
 app.get("/api/health", (req, res) => {
   res.status(200).json({

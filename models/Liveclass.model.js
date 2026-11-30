@@ -166,6 +166,8 @@ const liveClassSchema = new mongoose.Schema(
       required: [true, "Training domain is required"],
       index: true,
     },
+    // null = open to every trainee of the domain
+batch: { type: mongoose.Schema.Types.ObjectId, ref: "TrainingBatch", default: null, index: true },
 
     // Any admin can host. Enforced in the controller.
     mentor: {
