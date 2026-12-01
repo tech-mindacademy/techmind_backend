@@ -772,6 +772,7 @@ import TrainingQuiz, { TrainingQuizAttempt } from "../models/TrainingQuiz.model.
 import TrainingAssignment from "../models/TrainingAssignment.model.js";
 import { asyncHandler, AppError } from "../middleware/error.middleware.js";
 import { cloudinary } from "../config/cloudinary.js";
+import TrainingSubmission from "../models/TrainingSubmission.model.js";
 
 const isId = (v) => mongoose.isValidObjectId(v);
 
@@ -1173,57 +1174,100 @@ export const myAttendance = asyncHandler(async (req, res) => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Paste this over the whole "QUIZZES" section of trainingPortal.controller.js
+// (from the QUIZZES banner down to, but not including, the ASSIGNMENTS banner).
+// Routes, models and the service file do not change.
+//
+// If your TrainingQuiz model restricts `showAnswersAfter` with an enum, make sure
+// it contains: "immediately", "after_pass", "never".
+// ─────────────────────────────────────────────────────────────────────────────
+
+// ─────────────────────────────────────────────────────────────────────────────
 // QUIZZES
 // ─────────────────────────────────────────────────────────────────────────────
 
 const QUESTION_TYPES = ["mcq", "true_false", "short_answer"];
+const ANSWER_MODES = ["immediately", "after_pass", "never"];
+const MAX_QUESTIONS = 100;
+// Network lag allowance: answers arriving this long after the timer ended still count.
+const GRACE_MS = 60 * 1000;
+
+const normText = (s) => String(s ?? "").toLowerCase().replace(/\s+/g, " ").trim();
 
 // Validates and cleans questions; keeps existing _ids so old attempts still match their questions.
 const normalizeQuestions = (questions) => {
   if (!Array.isArray(questions) || !questions.length) throw new AppError("At least one question is required.", 400);
+  if (questions.length > MAX_QUESTIONS) throw new AppError(`A quiz can have at most ${MAX_QUESTIONS} questions.`, 400);
 
   return questions.map((q, i) => {
-    const text = String(q.questionText || "").trim();
-    if (!text) throw new AppError("Each question needs text.", 400);
+    const text = String(q.questionText || "").trim().slice(0, 1000);
+    if (!text) throw new AppError(`Question ${i + 1} needs text.`, 400);
     const type = q.questionType || "mcq";
-    if (!QUESTION_TYPES.includes(type)) throw new AppError(`Question "${text}" has an invalid type.`, 400);
+    if (!QUESTION_TYPES.includes(type)) throw new AppError(`Question ${i + 1} has an invalid type.`, 400);
 
     const out = {
       ...(q._id && isId(q._id) ? { _id: q._id } : {}),
       questionText: text,
       questionType: type,
-      explanation: q.explanation || "",
-      points: Math.max(1, Number(q.points) || 1),
+      explanation: String(q.explanation || "").trim().slice(0, 1000),
+      points: Math.min(100, Math.max(1, Math.round(Number(q.points)) || 1)),
       order: i,
       options: [],
       correctAnswers: [],
     };
 
     if (type === "short_answer") {
-      out.correctAnswers = (q.correctAnswers || []).map((a) => String(a).trim()).filter(Boolean);
-      if (!out.correctAnswers.length) throw new AppError(`Question "${text}" needs at least one accepted answer.`, 400);
+      out.correctAnswers = [...new Set((q.correctAnswers || []).map((a) => String(a).trim().slice(0, 200)).filter(Boolean))];
+      if (!out.correctAnswers.length) throw new AppError(`Question ${i + 1} needs at least one accepted answer.`, 400);
     } else {
       out.options = (q.options || [])
         .filter((o) => o?.text?.trim())
-        .map((o) => ({ ...(o._id && isId(o._id) ? { _id: o._id } : {}), text: o.text.trim(), isCorrect: !!o.isCorrect }));
-      if (out.options.length < 2) throw new AppError(`Question "${text}" needs at least two options.`, 400);
+        .map((o) => ({
+          ...(o._id && isId(o._id) ? { _id: o._id } : {}),
+          text: o.text.trim().slice(0, 300),
+          isCorrect: !!o.isCorrect,
+        }));
+      if (out.options.length < 2) throw new AppError(`Question ${i + 1} needs at least two options.`, 400);
       const correct = out.options.filter((o) => o.isCorrect).length;
-      if (!correct) throw new AppError(`Question "${text}" needs at least one correct option.`, 400);
-      if (type === "true_false" && correct !== 1) throw new AppError(`Question "${text}" needs exactly one correct answer.`, 400);
+      if (!correct) throw new AppError(`Question ${i + 1} needs at least one correct option.`, 400);
+      if (type === "true_false" && correct !== 1) throw new AppError(`Question ${i + 1} needs exactly one correct answer.`, 400);
     }
     return out;
   });
 };
 
-const QUIZ_FIELDS = ["title", "description", "timeLimit", "passMark", "maxAttempts", "shuffleQuestions", "showAnswersAfter", "isPublished"];
+const intIn = (v, lo, hi, label) => {
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n) || n < lo || n > hi) throw new AppError(`${label} must be between ${lo} and ${hi}.`, 400);
+  return n;
+};
+const asBool = (v) => v === true || v === "true";
+
+// Only fields that were sent are returned, so the same helper serves create and update.
+const readQuizSettings = (b) => {
+  const has = (k) => b[k] !== undefined && b[k] !== "" && b[k] !== null;
+  const out = {};
+  if (b.description !== undefined) out.description = String(b.description || "").trim().slice(0, 1000);
+  if (has("timeLimit")) out.timeLimit = intIn(b.timeLimit, 0, 300, "Time limit");
+  if (has("passMark")) out.passMark = intIn(b.passMark, 0, 100, "Pass mark");
+  if (has("maxAttempts")) out.maxAttempts = intIn(b.maxAttempts, 0, 20, "Attempts");
+  if (b.shuffleQuestions !== undefined) out.shuffleQuestions = asBool(b.shuffleQuestions);
+  if (b.isPublished !== undefined) out.isPublished = asBool(b.isPublished);
+  if (has("showAnswersAfter")) {
+    if (!ANSWER_MODES.includes(b.showAnswersAfter)) throw new AppError("Choose when answers are shown.", 400);
+    out.showAnswersAfter = b.showAnswersAfter;
+  }
+  return out;
+};
 
 export const adminCreateQuiz = asyncHandler(async (req, res) => {
   const b = req.body;
-  if (!b.title?.trim()) throw new AppError("Quiz title is required.", 400);
+  const title = String(b.title || "").trim();
+  if (!title) throw new AppError("Quiz title is required.", 400);
+  if (title.length > 150) throw new AppError("Title must be 150 characters or fewer.", 400);
   const questions = normalizeQuestions(b.questions);
   const aud = await resolveAudience(b.domain, b.batch);
-  const data = { ...aud, createdBy: req.user._id, questions };
-  QUIZ_FIELDS.forEach((f) => { if (b[f] !== undefined && b[f] !== "") data[f] = b[f]; });
+  const data = { ...aud, createdBy: req.user._id, title, questions, ...readQuizSettings(b) };
   if (b.dueDate) data.dueDate = parseDue(b.dueDate);
   const quiz = await TrainingQuiz.create(data);
   res.status(201).json({ success: true, quiz });
@@ -1234,19 +1278,33 @@ export const adminListQuizzes = asyncHandler(async (req, res) => {
     TrainingQuiz.find().populate("batch", "name").sort({ createdAt: -1 }).lean(),
     TrainingQuizAttempt.aggregate([
       { $match: { status: "graded" } },
-      { $group: { _id: "$quiz", attempts: { $sum: 1 }, avg: { $avg: "$scorePercent" } } },
+      {
+        $group: {
+          _id: "$quiz",
+          attempts: { $sum: 1 },
+          avg: { $avg: "$scorePercent" },
+          passed: { $sum: { $cond: ["$passed", 1, 0] } },
+          students: { $addToSet: "$student" },
+        },
+      },
     ]),
   ]);
   const by = Object.fromEntries(stats.map((s) => [String(s._id), s]));
   res.json({
     success: true,
-    quizzes: quizzes.map((q) => ({
-      ...q,
-      questionCount: q.questions.length,
-      questions: undefined,
-      attempts: by[String(q._id)]?.attempts || 0,
-      avgScore: by[String(q._id)] ? Math.round(by[String(q._id)].avg) : null,
-    })),
+    quizzes: quizzes.map((q) => {
+      const s = by[String(q._id)];
+      return {
+        ...q,
+        questionCount: q.questions.length,
+        totalPoints: q.questions.reduce((t, x) => t + (x.points || 1), 0),
+        questions: undefined,
+        attempts: s?.attempts || 0,
+        studentCount: s?.students.length || 0,
+        avgScore: s ? Math.round(s.avg) : null,
+        passRate: s ? Math.round((s.passed / s.attempts) * 100) : null,
+      };
+    }),
   });
 });
 
@@ -1259,7 +1317,13 @@ export const adminGetQuiz = asyncHandler(async (req, res, next) => {
 export const adminUpdateQuiz = asyncHandler(async (req, res, next) => {
   const quiz = isId(req.params.id) ? await TrainingQuiz.findById(req.params.id) : null;
   if (!quiz) return next(new AppError("Quiz not found.", 404));
-  QUIZ_FIELDS.forEach((f) => { if (req.body[f] !== undefined) quiz[f] = req.body[f] === "" ? undefined : req.body[f]; });
+
+  if (req.body.title !== undefined) {
+    const t = String(req.body.title).trim();
+    if (!t || t.length > 150) return next(new AppError("Title is required and must be 150 characters or fewer.", 400));
+    quiz.title = t;
+  }
+  Object.assign(quiz, readQuizSettings(req.body));
   if (req.body.dueDate !== undefined) quiz.dueDate = parseDue(req.body.dueDate) || undefined;
   if (req.body.questions) quiz.questions = normalizeQuestions(req.body.questions);
   await quiz.save();
@@ -1274,14 +1338,51 @@ export const adminDeleteQuiz = asyncHandler(async (req, res, next) => {
   res.json({ success: true, message: "Quiz deleted." });
 });
 
+// Attempts plus how often each question was answered correctly (hardest questions are easy to spot).
 export const adminQuizAttempts = asyncHandler(async (req, res, next) => {
-  const quiz = isId(req.params.id) ? await TrainingQuiz.findById(req.params.id).select("title passMark") : null;
+  const quiz = isId(req.params.id)
+    ? await TrainingQuiz.findById(req.params.id).select("title passMark questions.questionText questions.points").lean()
+    : null;
   if (!quiz) return next(new AppError("Quiz not found.", 404));
-  const attempts = await TrainingQuizAttempt.find({ quiz: quiz._id, status: "graded" })
-    .select("-answers")
-    .populate("student", "name email")
-    .sort({ createdAt: -1 });
-  res.json({ success: true, quiz, attempts });
+
+  const [attempts, perQuestion] = await Promise.all([
+    TrainingQuizAttempt.find({ quiz: quiz._id, status: "graded" })
+      .select("-answers")
+      .populate("student", "name email")
+      .sort({ createdAt: -1 })
+      .lean(),
+    TrainingQuizAttempt.aggregate([
+      { $match: { quiz: quiz._id, status: "graded" } },
+      { $unwind: "$answers" },
+      {
+        $group: {
+          _id: "$answers.questionId",
+          answered: { $sum: 1 },
+          correct: { $sum: { $cond: ["$answers.isCorrect", 1, 0] } },
+        },
+      },
+    ]),
+  ]);
+
+  const by = Object.fromEntries(perQuestion.map((s) => [String(s._id), s]));
+  const questionStats = quiz.questions.map((q, i) => {
+    const s = by[String(q._id)];
+    return {
+      _id: q._id,
+      number: i + 1,
+      questionText: q.questionText,
+      points: q.points,
+      answered: s?.answered || 0,
+      correctRate: s ? Math.round((s.correct / s.answered) * 100) : null,
+    };
+  });
+
+  res.json({
+    success: true,
+    quiz: { _id: quiz._id, title: quiz.title, passMark: quiz.passMark },
+    attempts,
+    questionStats,
+  });
 });
 
 // ─── Trainee quizzes ─────────────────────────────────────────────────────────
@@ -1313,8 +1414,8 @@ const gradeAttempt = (quiz, submitted = []) => {
       const correctId = question.options.find((o) => o.isCorrect)?._id;
       isCorrect = !!correctId && unique.length === 1 && String(correctId) === unique[0];
     } else {
-      const typed = String(sub.textAnswer ?? "").toLowerCase().trim();
-      isCorrect = !!typed && question.correctAnswers.some((a) => a.toLowerCase().trim() === typed);
+      const typed = normText(sub.textAnswer);
+      isCorrect = !!typed && question.correctAnswers.some((a) => normText(a) === typed);
     }
 
     const pts = isCorrect ? question.points : 0;
@@ -1332,7 +1433,32 @@ const gradeAttempt = (quiz, submitted = []) => {
   return { gradedAnswers, totalPoints, earnedPoints, scorePercent };
 };
 
-const safeQuestions = (quiz) => {
+// Same attempt always sees the same order, so resuming never reshuffles the questions.
+const seededRandom = (seed) => {
+  let h = 1779033703 ^ seed.length;
+  for (let i = 0; i < seed.length; i++) {
+    h = Math.imul(h ^ seed.charCodeAt(i), 3432918353);
+    h = (h << 13) | (h >>> 19);
+  }
+  return () => {
+    h = Math.imul(h ^ (h >>> 16), 2246822507);
+    h = Math.imul(h ^ (h >>> 13), 3266489909);
+    h ^= h >>> 16;
+    return (h >>> 0) / 4294967296;
+  };
+};
+
+const seededShuffle = (arr, seed) => {
+  const rnd = seededRandom(String(seed));
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(rnd() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+};
+
+const safeQuestions = (quiz, attemptId) => {
   const list = quiz.questions.map((q) => ({
     _id: q._id,
     questionText: q.questionText,
@@ -1341,7 +1467,37 @@ const safeQuestions = (quiz) => {
     points: q.points,
     order: q.order,
   }));
-  return quiz.shuffleQuestions ? shuffle(list) : list;
+  return quiz.shuffleQuestions ? seededShuffle(list, attemptId) : list;
+};
+
+const endsAt = (quiz, attempt) => new Date(attempt.startedAt).getTime() + quiz.timeLimit * 60000;
+const secondsLeft = (quiz, attempt, now) =>
+  quiz.timeLimit > 0 ? Math.max(0, Math.round((endsAt(quiz, attempt) - now) / 1000)) : null;
+const isExpired = (quiz, attempt, now) => quiz.timeLimit > 0 && now > endsAt(quiz, attempt) + GRACE_MS;
+
+// Grades and closes an attempt. The status filter makes it atomic: a double submit
+// (two tabs, a retry) can only close the attempt once.
+const finishAttempt = async (quiz, attempt, answers, now = Date.now()) => {
+  const { gradedAnswers, totalPoints, earnedPoints, scorePercent } = gradeAttempt(quiz, answers);
+  const passed = scorePercent >= quiz.passMark;
+  const taken = Math.max(0, Math.round((now - new Date(attempt.startedAt).getTime()) / 1000));
+  const done = await TrainingQuizAttempt.findOneAndUpdate(
+    { _id: attempt._id, status: "in_progress" },
+    {
+      $set: {
+        answers: gradedAnswers,
+        totalPoints,
+        earnedPoints,
+        scorePercent,
+        passed,
+        submittedAt: new Date(now),
+        timeTakenSeconds: quiz.timeLimit > 0 ? Math.min(taken, quiz.timeLimit * 60) : taken,
+        status: "graded",
+      },
+    },
+    { new: true }
+  );
+  return done ? { attempt: done, gradedAnswers, totalPoints, earnedPoints, scorePercent, passed } : null;
 };
 
 export const myQuizzes = asyncHandler(async (req, res) => {
@@ -1363,11 +1519,15 @@ export const myQuizzes = asyncHandler(async (req, res) => {
     by[k] = [...(by[k] || []), a];
   });
 
+  const now = Date.now();
   res.json({
     success: true,
     quizzes: quizzes.map((q) => {
       const mine = by[String(q._id)] || [];
       const graded = mine.filter((a) => a.status === "graded");
+      const open = mine.find((a) => a.status === "in_progress");
+      // An abandoned attempt past its limit is closed the next time the quiz is started, so it is not "in progress".
+      const inProgress = !!open && !isExpired(q, open, now);
       return {
         _id: q._id,
         title: q.title,
@@ -1377,12 +1537,14 @@ export const myQuizzes = asyncHandler(async (req, res) => {
         passMark: q.passMark,
         maxAttempts: q.maxAttempts,
         dueDate: q.dueDate,
+        closed: !!q.dueDate && now > new Date(q.dueDate).getTime() && !inProgress,
         questionCount: q.questions.length,
         totalPoints: q.questions.reduce((s, x) => s + x.points, 0),
-        attemptsUsed: graded.length,
+        attemptsUsed: graded.length + (open && !inProgress ? 1 : 0),
+        attemptsLeft: q.maxAttempts > 0 ? Math.max(0, q.maxAttempts - graded.length - (open && !inProgress ? 1 : 0)) : null,
         bestScore: graded.length ? Math.max(...graded.map((a) => a.scorePercent)) : null,
         passed: graded.some((a) => a.passed),
-        inProgress: mine.some((a) => a.status === "in_progress"),
+        inProgress,
         attempts: graded.map((a) => ({
           _id: a._id,
           attemptNumber: a.attemptNumber,
@@ -1400,15 +1562,29 @@ export const myQuizzes = asyncHandler(async (req, res) => {
 
 export const startQuiz = asyncHandler(async (req, res, next) => {
   const quiz = await loadForTrainee(TrainingQuiz, req);
-  if (!quiz.isPublished) return next(new AppError("This quiz is not available.", 404));
+  if (!quiz.isPublished || !quiz.questions.length) return next(new AppError("This quiz is not available.", 404));
 
-  const resume = async () => {
-    const existing = await TrainingQuizAttempt.findOne({ quiz: quiz._id, student: req.user._id, status: "in_progress" });
-    if (!existing) return false;
-    res.json({ success: true, resumed: true, attempt: existing, questions: safeQuestions(quiz), timeLimit: quiz.timeLimit });
-    return true;
-  };
-  if (await resume()) return undefined;
+  const now = Date.now();
+  const payload = (attempt, resumed) => ({
+    success: true,
+    resumed,
+    attempt,
+    questions: safeQuestions(quiz, attempt._id),
+    timeLimit: quiz.timeLimit,
+    // The server's view of the clock, so a wrong device clock cannot give extra time.
+    remainingSeconds: secondsLeft(quiz, attempt, now),
+  });
+
+  // Continue an attempt that is still running...
+  const existing = await TrainingQuizAttempt.findOne({ quiz: quiz._id, student: req.user._id, status: "in_progress" });
+  if (existing) {
+    if (!isExpired(quiz, existing, now)) return res.json(payload(existing, true));
+    await finishAttempt(quiz, existing, [], now); // ...or close one that was abandoned past its limit (counts as an attempt).
+  }
+
+  if (quiz.dueDate && now > new Date(quiz.dueDate).getTime()) {
+    return next(new AppError("This quiz is closed. The due date has passed.", 400));
+  }
 
   const used = await TrainingQuizAttempt.countDocuments({ quiz: quiz._id, student: req.user._id, status: "graded" });
   if (quiz.maxAttempts > 0 && used >= quiz.maxAttempts) {
@@ -1420,12 +1596,15 @@ export const startQuiz = asyncHandler(async (req, res, next) => {
       quiz: quiz._id,
       student: req.user._id,
       attemptNumber: used + 1,
-      startedAt: new Date(),
+      startedAt: new Date(now),
     });
-    return res.status(201).json({ success: true, attempt, questions: safeQuestions(quiz), timeLimit: quiz.timeLimit });
+    return res.status(201).json(payload(attempt, false));
   } catch (e) {
     // A parallel request already created the in-progress attempt (unique partial index).
-    if (e.code === 11000 && (await resume())) return undefined;
+    if (e.code === 11000) {
+      const again = await TrainingQuizAttempt.findOne({ quiz: quiz._id, student: req.user._id, status: "in_progress" });
+      if (again) return res.json(payload(again, true));
+    }
     throw e;
   }
 });
@@ -1436,26 +1615,15 @@ export const submitQuiz = asyncHandler(async (req, res, next) => {
   const attempt = isId(attemptId)
     ? await TrainingQuizAttempt.findOne({ _id: attemptId, quiz: quiz._id, student: req.user._id, status: "in_progress" })
     : null;
-  if (!attempt) return next(new AppError("Active attempt not found.", 404));
+  if (!attempt) return next(new AppError("Active attempt not found. It may already have been submitted.", 404));
 
-  // The timer is enforced here too. Answers sent more than a minute past the limit are ignored.
+  // The timer is enforced here too: answers that arrive well after the limit are ignored.
   const now = Date.now();
-  const expired =
-    quiz.timeLimit > 0 && now > new Date(attempt.startedAt).getTime() + quiz.timeLimit * 60000 + 60000;
+  const timedOut = isExpired(quiz, attempt, now);
+  const done = await finishAttempt(quiz, attempt, timedOut ? [] : answers, now);
+  if (!done) return next(new AppError("This attempt was already submitted.", 409));
 
-  const { gradedAnswers, totalPoints, earnedPoints, scorePercent } = gradeAttempt(quiz, expired ? [] : answers);
-  const passed = scorePercent >= quiz.passMark;
-
-  attempt.answers = gradedAnswers;
-  attempt.totalPoints = totalPoints;
-  attempt.earnedPoints = earnedPoints;
-  attempt.scorePercent = scorePercent;
-  attempt.passed = passed;
-  attempt.submittedAt = new Date(now);
-  attempt.timeTakenSeconds = Math.max(0, Math.round((now - new Date(attempt.startedAt).getTime()) / 1000));
-  attempt.status = "graded";
-  await attempt.save();
-
+  const { attempt: saved, gradedAnswers, totalPoints, earnedPoints, scorePercent, passed } = done;
   const showAnswers =
     quiz.showAnswersAfter === "immediately" || (quiz.showAnswersAfter === "after_pass" && passed);
 
@@ -1475,14 +1643,15 @@ export const submitQuiz = asyncHandler(async (req, res, next) => {
   res.json({
     success: true,
     result: {
-      attemptId: attempt._id,
+      attemptId: saved._id,
       scorePercent,
       earnedPoints,
       totalPoints,
       passed,
       passMark: quiz.passMark,
-      attemptNumber: attempt.attemptNumber,
-      timeTakenSeconds: attempt.timeTakenSeconds,
+      attemptNumber: saved.attemptNumber,
+      timeTakenSeconds: saved.timeTakenSeconds,
+      timedOut,
     },
     questions,
   });
@@ -1492,18 +1661,213 @@ export const submitQuiz = asyncHandler(async (req, res, next) => {
 // ASSIGNMENTS
 // ─────────────────────────────────────────────────────────────────────────────
 
+// export const adminCreateAssignment = withUploadCleanup(async (req, res) => {
+//   const b = req.body;
+//   if (!b.title?.trim() || !b.description?.trim()) throw new AppError("Title and instructions are required.", 400);
+//   const aud = await resolveAudience(b.domain, b.batch);
+//   const assignment = await TrainingAssignment.create({
+//     title: b.title,
+//     description: b.description,
+//     ...aud,
+//     maxMarks: Number(b.maxMarks) || 100,
+//     dueDate: parseDue(b.dueDate),
+//     allowLateSubmission: b.allowLateSubmission !== "false",
+//     allowedFileTypes: parseList(b.allowedFileTypes, DEFAULT_FILE_TYPES),
+//     attachments: mapFiles(req.files),
+//     createdBy: req.user._id,
+//   });
+//   res.status(201).json({ success: true, assignment });
+// });
+
+// export const adminListAssignments = asyncHandler(async (req, res) => {
+//   const list = await TrainingAssignment.find().populate("batch", "name").sort({ createdAt: -1 }).lean();
+//   res.json({
+//     success: true,
+//     assignments: list.map((a) => ({
+//       ...a,
+//       submissions: undefined,
+//       submissionCount: a.submissions.length,
+//       gradedCount: a.submissions.filter((s) => s.status === "graded").length,
+//     })),
+//   });
+// });
+
+// export const adminUpdateAssignment = withUploadCleanup(async (req, res) => {
+//   const a = isId(req.params.id) ? await TrainingAssignment.findById(req.params.id) : null;
+//   if (!a) throw new AppError("Assignment not found.", 404);
+//   ["title", "description"].forEach((f) => { if (req.body[f] !== undefined) a[f] = req.body[f]; });
+//   if (req.body.maxMarks !== undefined) a.maxMarks = Number(req.body.maxMarks) || a.maxMarks;
+//   if (req.body.dueDate !== undefined) a.dueDate = parseDue(req.body.dueDate);
+//   if (req.body.allowLateSubmission !== undefined) a.allowLateSubmission = req.body.allowLateSubmission !== "false";
+//   if (req.body.allowedFileTypes) a.allowedFileTypes = parseList(req.body.allowedFileTypes, DEFAULT_FILE_TYPES);
+//   if (req.files?.length) a.attachments.push(...mapFiles(req.files));
+//   await a.save();
+//   res.json({ success: true, assignment: a });
+// });
+
+// export const adminDeleteAssignment = asyncHandler(async (req, res, next) => {
+//   const a = isId(req.params.id) ? await TrainingAssignment.findById(req.params.id) : null;
+//   if (!a) return next(new AppError("Assignment not found.", 404));
+//   await destroyFiles([...a.attachments, ...a.submissions.flatMap((s) => s.files)]);
+//   await a.deleteOne();
+//   res.json({ success: true, message: "Assignment deleted." });
+// });
+
+// export const adminSubmissions = asyncHandler(async (req, res, next) => {
+//   const a = isId(req.params.id)
+//     ? await TrainingAssignment.findById(req.params.id).populate("submissions.student", "name email")
+//     : null;
+//   if (!a) return next(new AppError("Assignment not found.", 404));
+//   res.json({
+//     success: true,
+//     assignment: { _id: a._id, title: a.title, maxMarks: a.maxMarks, dueDate: a.dueDate },
+//     submissions: a.submissions,
+//   });
+// });
+
+// export const adminGradeSubmission = asyncHandler(async (req, res, next) => {
+//   const a = isId(req.params.id) ? await TrainingAssignment.findById(req.params.id) : null;
+//   if (!a) return next(new AppError("Assignment not found.", 404));
+//   const sub = isId(req.params.sid) ? a.submissions.id(req.params.sid) : null;
+//   if (!sub) return next(new AppError("Submission not found.", 404));
+
+//   const { grade, feedback, requestResubmit } = req.body;
+//   const fb = String(feedback || "").slice(0, 1000);
+//   if (requestResubmit) {
+//     sub.status = "resubmit_requested";
+//     sub.feedback = fb || "Please resubmit with corrections.";
+//   } else {
+//     const g = Number(grade);
+//     if (grade === undefined || grade === "" || Number.isNaN(g)) return next(new AppError("Grade is required.", 400));
+//     if (g < 0 || g > a.maxMarks) return next(new AppError(`Grade must be between 0 and ${a.maxMarks}.`, 400));
+//     sub.grade = g;
+//     sub.feedback = fb;
+//     sub.status = "graded";
+//     sub.gradedBy = req.user._id;
+//     sub.gradedAt = new Date();
+//   }
+//   await a.save();
+//   res.json({ success: true, submission: sub });
+// });
+
+// // ─── Trainee assignments ─────────────────────────────────────────────────────
+
+// const mineOf = (a, userId) => (a.submissions || []).find((s) => String(s.student) === String(userId)) || null;
+
+// const traineeView = (a, userId) => ({
+//   _id: a._id,
+//   title: a.title,
+//   description: a.description,
+//   batch: a.batch,
+//   maxMarks: a.maxMarks,
+//   dueDate: a.dueDate,
+//   allowLateSubmission: a.allowLateSubmission,
+//   allowedFileTypes: a.allowedFileTypes,
+//   attachments: a.attachments,
+//   mySubmission: mineOf(a, userId),
+// });
+
+// export const myAssignments = asyncHandler(async (req, res) => {
+//   // Only this trainee's own submission is loaded, never other students' work.
+//   const list = await TrainingAssignment.find(audience(req.trainingApplications))
+//     .select({ submissions: { $elemMatch: { student: req.user._id } } })
+//     .populate("batch", "name")
+//     .sort({ createdAt: -1 })
+//     .lean();
+//   res.json({ success: true, assignments: list.map((a) => traineeView(a, req.user._id)) });
+// });
+
+// export const submitMyAssignment = withUploadCleanup(async (req, res) => {
+//   const a = await loadForTrainee(TrainingAssignment, req);
+//   const overdue = a.dueDate && new Date() > new Date(a.dueDate);
+//   if (overdue && !a.allowLateSubmission) throw new AppError("The deadline for this assignment has passed.", 400);
+
+//   const existing = a.submissions.find((s) => String(s.student) === String(req.user._id));
+//   if (existing?.status === "graded") {
+//     throw new AppError("This assignment is already graded. Ask your trainer to request a resubmission.", 400);
+//   }
+
+//   const textAnswer = String(req.body.textAnswer || "").slice(0, 5000);
+//   const files = mapFiles(req.files);
+//   if (!files.length && !textAnswer.trim()) throw new AppError("Attach a file or write an answer.", 400);
+
+//   const allowed = (a.allowedFileTypes || []).map((t) => t.toLowerCase());
+//   const bad = files.filter((f) => allowed.length && !allowed.includes(f.fileType));
+//   if (bad.length) throw new AppError(`File type not allowed: ${bad.map((f) => f.title).join(", ")}.`, 400);
+
+//   const oldFiles = existing ? existing.files.map((f) => ({ public_id: f.public_id, resourceType: f.resourceType })) : [];
+
+//   if (existing) {
+//     existing.files = files;
+//     existing.textAnswer = textAnswer;
+//     existing.status = "submitted";
+//     existing.grade = null;
+//     existing.feedback = "";
+//     existing.gradedAt = undefined;
+//     existing.gradedBy = undefined;
+//     existing.submittedAt = new Date();
+//     existing.isLate = !!overdue;
+//   } else {
+//     a.submissions.push({
+//       student: req.user._id, files, textAnswer, status: "submitted", submittedAt: new Date(), isLate: !!overdue,
+//     });
+//   }
+//   await a.save();
+//   await destroyFiles(oldFiles); // only after the new submission is safely stored
+
+//   res.json({
+//     success: true,
+//     message: existing ? "Assignment resubmitted." : "Assignment submitted.",
+//     submission: mineOf(a, req.user._id),
+//   });
+// });
+const MAX_ATTACHMENTS = 5;
+
+const normalizeTypes = (list) => [
+  ...new Set(list.map((t) => String(t).toLowerCase().replace(/^\./, "").trim()).filter(Boolean)),
+];
+
+const parseMarks = (value, fallback) => {
+  if (value === undefined || value === "" || value === null) return fallback;
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n) || n < 1 || n > 1000) throw new AppError("Max marks must be between 1 and 1000.", 400);
+  return n;
+};
+
+// How many active trainees an assignment is aimed at. One aggregate for the whole list.
+const expectedCounter = async () => {
+  const rows = await Application.aggregate([
+    { $match: { status: { $in: ELIGIBLE } } },
+    { $group: { _id: { d: "$domain", b: "$batch" }, n: { $sum: 1 } } },
+  ]);
+  const byDomain = {};
+  const byBatch = {};
+  rows.forEach((r) => {
+    byDomain[r._id.d] = (byDomain[r._id.d] || 0) + r.n;
+    if (r._id.b) byBatch[String(r._id.b)] = r.n;
+  });
+  return (a) => (a.batch ? byBatch[String(a.batch._id || a.batch)] || 0 : byDomain[a.domain] || 0);
+};
+
+const submissionFiles = (docs) => docs.flatMap((s) => (s.files || []).map((f) => (f.toObject ? f.toObject() : f)));
+
 export const adminCreateAssignment = withUploadCleanup(async (req, res) => {
   const b = req.body;
-  if (!b.title?.trim() || !b.description?.trim()) throw new AppError("Title and instructions are required.", 400);
+  const title = String(b.title || "").trim();
+  const description = String(b.description || "").trim();
+  if (!title || !description) throw new AppError("Title and instructions are required.", 400);
+  if (title.length > 150) throw new AppError("Title must be 150 characters or fewer.", 400);
+  if (req.files?.length > MAX_ATTACHMENTS) throw new AppError(`Attach at most ${MAX_ATTACHMENTS} reference files.`, 400);
+
   const aud = await resolveAudience(b.domain, b.batch);
   const assignment = await TrainingAssignment.create({
-    title: b.title,
-    description: b.description,
+    title,
+    description,
     ...aud,
-    maxMarks: Number(b.maxMarks) || 100,
+    maxMarks: parseMarks(b.maxMarks, 100),
     dueDate: parseDue(b.dueDate),
     allowLateSubmission: b.allowLateSubmission !== "false",
-    allowedFileTypes: parseList(b.allowedFileTypes, DEFAULT_FILE_TYPES),
+    allowedFileTypes: normalizeTypes(parseList(b.allowedFileTypes, DEFAULT_FILE_TYPES)),
     attachments: mapFiles(req.files),
     createdBy: req.user._id,
   });
@@ -1511,65 +1875,129 @@ export const adminCreateAssignment = withUploadCleanup(async (req, res) => {
 });
 
 export const adminListAssignments = asyncHandler(async (req, res) => {
-  const list = await TrainingAssignment.find().populate("batch", "name").sort({ createdAt: -1 }).lean();
+  const [list, stats, expectedFor] = await Promise.all([
+    TrainingAssignment.find().populate("batch", "name").sort({ createdAt: -1 }).lean(),
+    TrainingSubmission.aggregate([{ $group: { _id: { a: "$assignment", s: "$status" }, n: { $sum: 1 } } }]),
+    expectedCounter(),
+  ]);
+
+  const by = {};
+  stats.forEach(({ _id, n }) => {
+    const k = String(_id.a);
+    by[k] = by[k] || { submitted: 0, graded: 0, resubmit_requested: 0 };
+    by[k][_id.s] = n;
+  });
+
   res.json({
     success: true,
-    assignments: list.map((a) => ({
-      ...a,
-      submissions: undefined,
-      submissionCount: a.submissions.length,
-      gradedCount: a.submissions.filter((s) => s.status === "graded").length,
-    })),
+    assignments: list.map((a) => {
+      const s = by[String(a._id)] || { submitted: 0, graded: 0, resubmit_requested: 0 };
+      return {
+        ...a,
+        submissionCount: s.submitted + s.graded + s.resubmit_requested,
+        gradedCount: s.graded,
+        pendingCount: s.submitted, // waiting for a grade
+        resubmitCount: s.resubmit_requested,
+        expectedCount: expectedFor(a),
+      };
+    }),
   });
 });
 
 export const adminUpdateAssignment = withUploadCleanup(async (req, res) => {
   const a = isId(req.params.id) ? await TrainingAssignment.findById(req.params.id) : null;
   if (!a) throw new AppError("Assignment not found.", 404);
-  ["title", "description"].forEach((f) => { if (req.body[f] !== undefined) a[f] = req.body[f]; });
-  if (req.body.maxMarks !== undefined) a.maxMarks = Number(req.body.maxMarks) || a.maxMarks;
+
+  if (req.body.title !== undefined) {
+    const t = String(req.body.title).trim();
+    if (!t || t.length > 150) throw new AppError("Title is required and must be 150 characters or fewer.", 400);
+    a.title = t;
+  }
+  if (req.body.description !== undefined) {
+    const d = String(req.body.description).trim();
+    if (!d) throw new AppError("Instructions are required.", 400);
+    a.description = d;
+  }
+
+  if (req.body.maxMarks !== undefined) {
+    const max = parseMarks(req.body.maxMarks, a.maxMarks);
+    if (max < a.maxMarks) {
+      const over = await TrainingSubmission.countDocuments({ assignment: a._id, status: "graded", grade: { $gt: max } });
+      if (over) {
+        throw new AppError(`${over} graded submission${over > 1 ? "s have" : " has"} more than ${max} marks. Regrade them first.`, 409);
+      }
+    }
+    a.maxMarks = max;
+  }
+
   if (req.body.dueDate !== undefined) a.dueDate = parseDue(req.body.dueDate);
   if (req.body.allowLateSubmission !== undefined) a.allowLateSubmission = req.body.allowLateSubmission !== "false";
-  if (req.body.allowedFileTypes) a.allowedFileTypes = parseList(req.body.allowedFileTypes, DEFAULT_FILE_TYPES);
-  if (req.files?.length) a.attachments.push(...mapFiles(req.files));
+  if (req.body.allowedFileTypes) a.allowedFileTypes = normalizeTypes(parseList(req.body.allowedFileTypes, DEFAULT_FILE_TYPES));
+
+  // Reference files: remove the ones the admin ticked off, then add new uploads.
+  const removeIds = new Set(parseList(req.body.removeAttachments, []).map(String));
+  const removed = a.attachments.filter((f) => removeIds.has(String(f._id))).map((f) => f.toObject());
+  const kept = a.attachments.filter((f) => !removeIds.has(String(f._id))).map((f) => f.toObject());
+  const added = mapFiles(req.files);
+  if (kept.length + added.length > MAX_ATTACHMENTS) {
+    throw new AppError(`An assignment can have at most ${MAX_ATTACHMENTS} reference files.`, 400);
+  }
+  a.attachments = [...kept, ...added];
+
   await a.save();
+  await destroyFiles(removed); // only after the save succeeded
   res.json({ success: true, assignment: a });
 });
 
 export const adminDeleteAssignment = asyncHandler(async (req, res, next) => {
   const a = isId(req.params.id) ? await TrainingAssignment.findById(req.params.id) : null;
   if (!a) return next(new AppError("Assignment not found.", 404));
-  await destroyFiles([...a.attachments, ...a.submissions.flatMap((s) => s.files)]);
+  const subs = await TrainingSubmission.find({ assignment: a._id }).select("files");
+  await destroyFiles([...a.attachments.map((f) => f.toObject()), ...submissionFiles(subs)]);
+  await TrainingSubmission.deleteMany({ assignment: a._id });
   await a.deleteOne();
   res.json({ success: true, message: "Assignment deleted." });
 });
 
 export const adminSubmissions = asyncHandler(async (req, res, next) => {
-  const a = isId(req.params.id)
-    ? await TrainingAssignment.findById(req.params.id).populate("submissions.student", "name email")
-    : null;
+  const a = isId(req.params.id) ? await TrainingAssignment.findById(req.params.id).lean() : null;
   if (!a) return next(new AppError("Assignment not found.", 404));
+  const [submissions, expectedFor] = await Promise.all([
+    TrainingSubmission.find({ assignment: a._id }).populate("student", "name email").sort({ submittedAt: -1 }).lean(),
+    expectedCounter(),
+  ]);
   res.json({
     success: true,
-    assignment: { _id: a._id, title: a.title, maxMarks: a.maxMarks, dueDate: a.dueDate },
-    submissions: a.submissions,
+    assignment: {
+      _id: a._id,
+      title: a.title,
+      maxMarks: a.maxMarks,
+      dueDate: a.dueDate,
+      domain: a.domain,
+      expected: expectedFor(a),
+    },
+    submissions,
   });
 });
 
 export const adminGradeSubmission = asyncHandler(async (req, res, next) => {
-  const a = isId(req.params.id) ? await TrainingAssignment.findById(req.params.id) : null;
+  const a = isId(req.params.id) ? await TrainingAssignment.findById(req.params.id).select("maxMarks") : null;
   if (!a) return next(new AppError("Assignment not found.", 404));
-  const sub = isId(req.params.sid) ? a.submissions.id(req.params.sid) : null;
+  const sub = isId(req.params.sid) ? await TrainingSubmission.findOne({ _id: req.params.sid, assignment: a._id }) : null;
   if (!sub) return next(new AppError("Submission not found.", 404));
 
   const { grade, feedback, requestResubmit } = req.body;
-  const fb = String(feedback || "").slice(0, 1000);
-  if (requestResubmit) {
+  const fb = String(feedback || "").trim().slice(0, 1000);
+
+  if (requestResubmit === true || requestResubmit === "true") {
+    // The old grade and feedback stay visible so the trainee knows what to fix.
     sub.status = "resubmit_requested";
     sub.feedback = fb || "Please resubmit with corrections.";
   } else {
     const g = Number(grade);
-    if (grade === undefined || grade === "" || Number.isNaN(g)) return next(new AppError("Grade is required.", 400));
+    if (grade === undefined || grade === null || grade === "" || Number.isNaN(g)) {
+      return next(new AppError("Grade is required.", 400));
+    }
     if (g < 0 || g > a.maxMarks) return next(new AppError(`Grade must be between 0 and ${a.maxMarks}.`, 400));
     sub.grade = g;
     sub.feedback = fb;
@@ -1577,78 +2005,81 @@ export const adminGradeSubmission = asyncHandler(async (req, res, next) => {
     sub.gradedBy = req.user._id;
     sub.gradedAt = new Date();
   }
-  await a.save();
+  await sub.save();
   res.json({ success: true, submission: sub });
 });
 
 // ─── Trainee assignments ─────────────────────────────────────────────────────
 
-const mineOf = (a, userId) => (a.submissions || []).find((s) => String(s.student) === String(userId)) || null;
-
-const traineeView = (a, userId) => ({
+const traineeView = (a, mine) => ({
   _id: a._id,
   title: a.title,
   description: a.description,
   batch: a.batch,
   maxMarks: a.maxMarks,
   dueDate: a.dueDate,
+  createdAt: a.createdAt,
   allowLateSubmission: a.allowLateSubmission,
   allowedFileTypes: a.allowedFileTypes,
   attachments: a.attachments,
-  mySubmission: mineOf(a, userId),
+  mySubmission: mine || null,
 });
 
 export const myAssignments = asyncHandler(async (req, res) => {
-  // Only this trainee's own submission is loaded, never other students' work.
   const list = await TrainingAssignment.find(audience(req.trainingApplications))
-    .select({ submissions: { $elemMatch: { student: req.user._id } } })
     .populate("batch", "name")
     .sort({ createdAt: -1 })
     .lean();
-  res.json({ success: true, assignments: list.map((a) => traineeView(a, req.user._id)) });
+  // Only this trainee's own submissions are loaded, never other students' work.
+  const mine = await TrainingSubmission.find({
+    student: req.user._id,
+    assignment: { $in: list.map((a) => a._id) },
+  }).lean();
+  const byAssignment = Object.fromEntries(mine.map((s) => [String(s.assignment), s]));
+  res.json({ success: true, assignments: list.map((a) => traineeView(a, byAssignment[String(a._id)])) });
 });
 
 export const submitMyAssignment = withUploadCleanup(async (req, res) => {
   const a = await loadForTrainee(TrainingAssignment, req);
-  const overdue = a.dueDate && new Date() > new Date(a.dueDate);
+  const now = new Date();
+  const overdue = !!(a.dueDate && now > new Date(a.dueDate));
   if (overdue && !a.allowLateSubmission) throw new AppError("The deadline for this assignment has passed.", 400);
 
-  const existing = a.submissions.find((s) => String(s.student) === String(req.user._id));
+  const existing = await TrainingSubmission.findOne({ assignment: a._id, student: req.user._id });
   if (existing?.status === "graded") {
     throw new AppError("This assignment is already graded. Ask your trainer to request a resubmission.", 400);
   }
 
-  const textAnswer = String(req.body.textAnswer || "").slice(0, 5000);
+  const textAnswer = String(req.body.textAnswer || "").trim().slice(0, 5000);
   const files = mapFiles(req.files);
-  if (!files.length && !textAnswer.trim()) throw new AppError("Attach a file or write an answer.", 400);
+  if (!files.length && !textAnswer) throw new AppError("Attach a file or write an answer.", 400);
 
   const allowed = (a.allowedFileTypes || []).map((t) => t.toLowerCase());
   const bad = files.filter((f) => allowed.length && !allowed.includes(f.fileType));
   if (bad.length) throw new AppError(`File type not allowed: ${bad.map((f) => f.title).join(", ")}.`, 400);
 
-  const oldFiles = existing ? existing.files.map((f) => ({ public_id: f.public_id, resourceType: f.resourceType })) : [];
-
-  if (existing) {
-    existing.files = files;
-    existing.textAnswer = textAnswer;
-    existing.status = "submitted";
-    existing.grade = null;
-    existing.feedback = "";
-    existing.gradedAt = undefined;
-    existing.gradedBy = undefined;
-    existing.submittedAt = new Date();
-    existing.isLate = !!overdue;
-  } else {
-    a.submissions.push({
-      student: req.user._id, files, textAnswer, status: "submitted", submittedAt: new Date(), isLate: !!overdue,
-    });
+  let saved;
+  try {
+    // Atomic: the filter refuses to touch a submission that got graded in the meantime,
+    // and the unique (assignment, student) index turns that case into a 11000 error.
+    saved = await TrainingSubmission.findOneAndUpdate(
+      { assignment: a._id, student: req.user._id, status: { $ne: "graded" } },
+      {
+        $set: { files, textAnswer, status: "submitted", grade: null, feedback: "", submittedAt: now, isLate: overdue },
+        $unset: { gradedAt: 1, gradedBy: 1 },
+        $inc: { revision: 1 },
+      },
+      { upsert: true, new: true }
+    );
+  } catch (e) {
+    if (e.code === 11000) throw new AppError("This assignment was just graded. Ask your trainer to request a resubmission.", 409);
+    throw e;
   }
-  await a.save();
-  await destroyFiles(oldFiles); // only after the new submission is safely stored
 
+  await destroyFiles(existing ? submissionFiles([existing]) : []); // only after the new work is stored
   res.json({
     success: true,
     message: existing ? "Assignment resubmitted." : "Assignment submitted.",
-    submission: mineOf(a, req.user._id),
+    submission: saved.toObject(),
   });
 });
